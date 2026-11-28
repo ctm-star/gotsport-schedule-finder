@@ -45,7 +45,6 @@ st.sidebar.caption(
 # BROWSER SETUP
 # --------------------------------------------------
 
-@st.cache_resource
 def start_browser():
     subprocess.run(
         [sys.executable, "-m", "playwright", "install", "chromium"],
