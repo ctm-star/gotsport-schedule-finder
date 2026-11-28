@@ -144,9 +144,7 @@ def discover_clubs(page, root, event_id):
 # --------------------------------------------------
 
 def download_club_export(page, root, event_id, club_id):
-    schedule_url = (
-        f"{root}/schedules?club={club_id}"
-    )
+    schedule_url = f"{root}/schedules?club={club_id}"
 
     page.goto(
         schedule_url,
@@ -154,37 +152,74 @@ def download_club_export(page, root, event_id, club_id):
         timeout=60000
     )
 
-    page.wait_for_timeout(1500)
+    page.wait_for_timeout(2500)
+
+    body_text = page.locator("body").inner_text(timeout=10000)
 
     if check_verification(page):
-        raise RuntimeError("Verification page encountered")
-
-    export_link = page.locator(
-        'a[href*="matches_export"]'
-    ).first
-
-    if export_link.count() == 0:
         raise RuntimeError(
-            "No matches_export hyperlink found on club schedule"
+            "GotSport verification page encountered. "
+            + body_text[:500]
         )
 
-    with page.expect_download(timeout=45000) as download_info:
-        export_link.click()
+    # Inspect every link containing matches_export.
+    links = page.locator(
+        'a[href*="matches_export"]'
+    )
 
-    download = download_info.value
+    link_count = links.count()
 
-    path = download.path()
+    if link_count == 0:
+        all_links = page.locator("a[href]").evaluate_all(
+            """els => els.map(a => ({
+                text: a.innerText,
+                href: a.href
+            }))"""
+        )
 
-    if not path:
-        raise RuntimeError("Download did not produce a file")
+        raise RuntimeError(
+            "No export hyperlink found. "
+            f"Current URL: {page.url}. "
+            f"Page title: {page.title()}. "
+            f"Links: {str(all_links[:30])[:2500]}. "
+            f"Page text: {body_text[:1000]}"
+        )
 
-    with open(path, "rb") as file:
-        content = file.read()
+    link = links.first
 
-    filename = download.suggested_filename or "schedule.csv"
+    href = link.get_attribute("href")
+    link_text = link.inner_text()
 
-    return content, filename
+    absolute_href = urljoin(page.url, href)
 
+    try:
+        with page.expect_download(timeout=30000) as download_info:
+            link.click(timeout=15000)
+
+        download = download_info.value
+
+        path = download.path()
+
+        if not path:
+            raise RuntimeError("Download event had no file path")
+
+        with open(path, "rb") as file:
+            content = file.read()
+
+        if not content:
+            raise RuntimeError("Downloaded file was empty")
+
+        return content, download.suggested_filename or "schedule.csv"
+
+    except Exception as exc:
+        raise RuntimeError(
+            f"Export link was found but download failed. "
+            f"Club ID: {club_id}. "
+            f"Link text: {link_text}. "
+            f"Link URL: {absolute_href}. "
+            f"Current page: {page.url}. "
+            f"Error: {str(exc)}"
+        )
 
 # --------------------------------------------------
 # READ CSV OR EXCEL DOWNLOAD
@@ -347,10 +382,11 @@ if st.button(
 
         st.info(f"Discovered {total} clubs.")
 
-        for index, (club_id, club_name) in enumerate(
-            clubs.items()
-        ):
+        test_clubs = list(clubs.items())[:1]
+        total = len(test_clubs)
 
+        for index, (club_id, club_name) in enumerate(test_clubs):
+    
             status.write(
                 f"Downloading {index + 1} of {total}: {club_name}"
             )
@@ -390,11 +426,20 @@ if st.button(
         browser.close()
         pw.stop()
 
-        if not reports:
-            raise RuntimeError(
-                "No club exports were successfully downloaded. "
-                "Check the scan report for details."
-            )
+        st.session_state["scan_log"] = pd.DataFrame(scan_log)
+
+    if not reports:
+    st.error("No exports downloaded successfully.")
+
+    st.subheader("Download diagnostics")
+    st.dataframe(
+        st.session_state["scan_log"],
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.stop()
+
 
         combined, removed = combine_reports(reports)
 
