@@ -1,9 +1,14 @@
 
 import re
-import requests
+import io
+import sys
+import subprocess
+from datetime import datetime
+from urllib.parse import urlparse, urljoin, parse_qs
+
+import pandas as pd
 import streamlit as st
-from bs4 import BeautifulSoup
-from urllib.parse import urljoin, urlparse
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
 st.set_page_config(
     page_title="GotSport Schedule Finder",
@@ -12,125 +17,615 @@ st.set_page_config(
 )
 
 st.title("⚽ GotSport Schedule Finder")
-st.caption("GotSport event discovery and schedule diagnostics")
+st.caption("Automatically collect and combine GotSport club schedules.")
 
-event_url = st.text_input(
+# --------------------------------------------------
+# SETTINGS
+# --------------------------------------------------
+
+DEFAULT_URL = "https://system.gotsport.com/org_event/events/54578"
+
+st.sidebar.header("Event settings")
+
+event_url = st.sidebar.text_input(
     "GotSport Event URL",
-    "https://system.gotsport.com/org_event/events/54578"
+    DEFAULT_URL
 )
 
-def inspect_page(url):
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/130.0.0.0 Safari/537.36"
-        )
-    }
+future_only = st.sidebar.checkbox(
+    "Future games only",
+    value=True
+)
 
-    response = requests.get(
-        url,
-        headers=headers,
-        timeout=30
+st.sidebar.caption(
+    "All downloaded report columns will be available as filters."
+)
+
+# --------------------------------------------------
+# BROWSER SETUP
+# --------------------------------------------------
+
+@st.cache_resource
+def start_browser():
+    subprocess.run(
+        [sys.executable, "-m", "playwright", "install", "chromium"],
+        check=True,
+        timeout=240
     )
 
-    soup = BeautifulSoup(response.text, "html.parser")
+    pw = sync_playwright().start()
 
-    title = soup.title.get_text(" ", strip=True) if soup.title else "No title"
+    browser = pw.chromium.launch(
+        headless=True,
+        args=["--no-sandbox", "--disable-dev-shm-usage"]
+    )
 
-    links = []
+    return pw, browser
 
-    for a in soup.find_all("a", href=True):
-        href = urljoin(url, a["href"])
-        label = a.get_text(" ", strip=True)
 
-        if "system.gotsport.com" in href:
-            links.append({
-                "Text": label,
-                "URL": href
-            })
+def check_verification(page):
+    text = page.locator("body").inner_text(timeout=10000).lower()
 
-    return {
-        "url": url,
-        "status": response.status_code,
-        "content_type": response.headers.get("Content-Type", ""),
-        "title": title,
-        "links": links,
-        "html": response.text,
-        "text": soup.get_text(" ", strip=True)
-    }
+    phrases = [
+        "please verify to continue",
+        "verifying, please wait",
+        "javascript is required to verify",
+        "captcha"
+    ]
 
-if st.button("Inspect GotSport Event", type="primary"):
+    return any(phrase in text for phrase in phrases)
+
+
+# --------------------------------------------------
+# DISCOVER CLUBS
+# --------------------------------------------------
+
+def discover_clubs(page, root, event_id):
+    page.goto(
+        root + "/clubs",
+        wait_until="domcontentloaded",
+        timeout=60000
+    )
+
+    page.wait_for_timeout(2000)
+
+    if check_verification(page):
+        raise RuntimeError(
+            "GotSport returned a browser verification page "
+            "instead of the clubs list. Automated access is "
+            "not currently available from this hosting environment."
+        )
+
+    clubs = {}
+
+    links = page.locator("a[href]").all()
+
+    for link in links:
+        try:
+            href = link.get_attribute("href") or ""
+            label = link.inner_text().strip()
+
+            if not href:
+                continue
+
+            absolute = urljoin(root + "/clubs", href)
+            parsed = urlparse(absolute)
+
+            if parsed.hostname != "system.gotsport.com":
+                continue
+
+            if event_id not in parsed.path:
+                continue
+
+            # Club IDs may appear in URL paths or query strings.
+            path_match = re.search(r"/clubs/(\d+)", parsed.path)
+
+            params = parse_qs(parsed.query)
+
+            club_ids = []
+
+            if path_match:
+                club_ids.append(path_match.group(1))
+
+            for key in ["club", "club_id"]:
+                club_ids.extend(params.get(key, []))
+
+            for club_id in club_ids:
+                if club_id.isdigit():
+                    clubs[club_id] = label or f"Club {club_id}"
+
+        except Exception:
+            continue
+
+    return clubs
+
+
+# --------------------------------------------------
+# DOWNLOAD CLUB EXPORTS
+# --------------------------------------------------
+
+def download_club_export(page, root, event_id, club_id):
+    schedule_url = (
+        f"{root}/schedules?club={club_id}"
+    )
+
+    page.goto(
+        schedule_url,
+        wait_until="domcontentloaded",
+        timeout=60000
+    )
+
+    page.wait_for_timeout(1500)
+
+    if check_verification(page):
+        raise RuntimeError("Verification page encountered")
+
+    export_link = page.locator(
+        'a[href*="matches_export"]'
+    ).first
+
+    if export_link.count() == 0:
+        raise RuntimeError(
+            "No matches_export hyperlink found on club schedule"
+        )
+
+    with page.expect_download(timeout=45000) as download_info:
+        export_link.click()
+
+    download = download_info.value
+
+    path = download.path()
+
+    if not path:
+        raise RuntimeError("Download did not produce a file")
+
+    with open(path, "rb") as file:
+        content = file.read()
+
+    filename = download.suggested_filename or "schedule.csv"
+
+    return content, filename
+
+
+# --------------------------------------------------
+# READ CSV OR EXCEL DOWNLOAD
+# --------------------------------------------------
+
+def read_schedule(content, filename):
+    lower = filename.lower()
+
+    if lower.endswith((".xlsx", ".xls")):
+        return pd.read_excel(io.BytesIO(content))
+
+    # Try CSV parsing with automatic delimiter detection.
+    try:
+        return pd.read_csv(
+            io.BytesIO(content),
+            sep=None,
+            engine="python"
+        )
+    except Exception:
+        pass
+
+    # Fallback for unusual CSV formatting.
+    for encoding in ["utf-8-sig", "cp1252", "latin1"]:
+        for delimiter in [",", "\t", ";"]:
+            try:
+                return pd.read_csv(
+                    io.BytesIO(content),
+                    encoding=encoding,
+                    sep=delimiter
+                )
+            except Exception:
+                continue
+
+    raise RuntimeError(
+        f"Could not read downloaded file: {filename}"
+    )
+
+
+# --------------------------------------------------
+# COMBINE AND DEDUPLICATE
+# --------------------------------------------------
+
+def combine_reports(reports):
+    if not reports:
+        raise RuntimeError("No club reports were downloaded.")
+
+    combined = pd.concat(
+        reports,
+        ignore_index=True,
+        sort=False
+    )
+
+    combined.columns = [
+        str(column).strip()
+        for column in combined.columns
+    ]
+
+    # Identify Match # without depending on capitalization.
+    match_column = next(
+        (
+            col for col in combined.columns
+            if col.strip().lower() in [
+                "match #",
+                "match#",
+                "match number",
+                "match no"
+            ]
+        ),
+        None
+    )
+
+    if match_column:
+        combined[match_column] = (
+            combined[match_column]
+            .astype("string")
+            .str.strip()
+        )
+
+        before = len(combined)
+
+        # Retain one record for each match number.
+        # Missing match numbers are retained.
+        valid_ids = combined[match_column].notna()
+
+        identified = combined[valid_ids].drop_duplicates(
+            subset=[match_column],
+            keep="first"
+        )
+
+        unidentified = combined[~valid_ids]
+
+        combined = pd.concat(
+            [identified, unidentified],
+            ignore_index=True
+        )
+
+        duplicates_removed = before - len(combined)
+
+    else:
+        duplicates_removed = 0
+
+    return combined, duplicates_removed
+
+
+# --------------------------------------------------
+# RUN SCAN
+# --------------------------------------------------
+
+if st.button(
+    "🔎 Scan all clubs and download schedules",
+    type="primary",
+    use_container_width=True
+):
 
     match = re.search(r"/events/(\d+)", event_url)
 
     if not match:
-        st.error("Invalid GotSport event URL")
+        st.error("Please enter a valid GotSport event URL.")
         st.stop()
 
     if urlparse(event_url).hostname != "system.gotsport.com":
-        st.error("Please use a GotSport event URL.")
+        st.error("Please enter a GotSport event URL.")
         st.stop()
 
     event_id = match.group(1)
-
     root = (
         f"https://system.gotsport.com/"
         f"org_event/events/{event_id}"
     )
 
-    pages = [
-        root,
-        root + "/schedules"
-    ]
+    reports = []
+    scan_log = []
 
-    for page_url in pages:
+    progress = st.progress(0)
+    status = st.empty()
 
-        st.divider()
-        st.subheader(page_url)
+    try:
+        with st.spinner("Starting browser..."):
+            pw, browser = start_browser()
 
-        try:
-            result = inspect_page(page_url)
+        context = browser.new_context(
+            accept_downloads=True
+        )
 
-            st.write("HTTP status:", result["status"])
-            st.write("Content type:", result["content_type"])
-            st.write("Page title:", result["title"])
+        page = context.new_page()
 
-            blocked = (
-                "challenge" in result["html"].lower()
-                or "captcha" in result["html"].lower()
+        status.write("Discovering clubs...")
+
+        clubs = discover_clubs(
+            page, root, event_id
+        )
+
+        if not clubs:
+            raise RuntimeError(
+                "No club IDs were discovered on the clubs page. "
+                "The page structure may need further investigation."
             )
 
-            if blocked:
-                st.warning(
-                    "A browser verification page may be blocking access."
+        total = len(clubs)
+
+        st.info(f"Discovered {total} clubs.")
+
+        for index, (club_id, club_name) in enumerate(
+            clubs.items()
+        ):
+
+            status.write(
+                f"Downloading {index + 1} of {total}: {club_name}"
+            )
+
+            try:
+                content, filename = download_club_export(
+                    page, root, event_id, club_id
                 )
 
-            relevant = [
-                x for x in result["links"]
-                if event_id in x["URL"]
-            ]
+                df = read_schedule(content, filename)
 
-            st.write(
-                f"GotSport links discovered: {len(relevant)}"
+                if df.empty:
+                    raise RuntimeError("Export contained no records")
+
+                reports.append(df)
+
+                scan_log.append({
+                    "Club": club_name,
+                    "Club ID": club_id,
+                    "Result": "Success",
+                    "Games retrieved": len(df),
+                    "Details": filename
+                })
+
+            except Exception as exc:
+                scan_log.append({
+                    "Club": club_name,
+                    "Club ID": club_id,
+                    "Result": "Failed",
+                    "Games retrieved": 0,
+                    "Details": str(exc)
+                })
+
+            progress.progress((index + 1) / total)
+
+        context.close()
+        browser.close()
+        pw.stop()
+
+        if not reports:
+            raise RuntimeError(
+                "No club exports were successfully downloaded. "
+                "Check the scan report for details."
             )
 
-            if relevant:
-                st.dataframe(relevant, use_container_width=True)
+        combined, removed = combine_reports(reports)
 
-            else:
-                st.info("No event-specific links found.")
+        st.session_state["combined"] = combined
+        st.session_state["scan_log"] = pd.DataFrame(scan_log)
+        st.session_state["duplicates_removed"] = removed
 
-            with st.expander("Page text preview"):
-                st.text(result["text"][:5000])
+        status.empty()
+        progress.empty()
 
-            with st.expander("HTML preview"):
-                st.code(result["html"][:4000], language="html")
+        st.success("Schedule collection completed!")
 
-        except Exception as e:
-            st.error(f"Could not inspect page: {e}")
+    except Exception as exc:
+        status.empty()
+        progress.empty()
+        st.error(str(exc))
 
-st.info(
-    "This is a diagnostic version. It does not yet extract games. "
-    "Its purpose is to identify GotSport's actual schedule structure."
-)
+        st.warning(
+            "If GotSport requires verification or an authorized "
+            "browser session, we will need to address that before "
+            "automated collection can work."
+        )
+
+
+# --------------------------------------------------
+# DYNAMIC FILTERING
+# --------------------------------------------------
+
+if "combined" in st.session_state:
+
+    original = st.session_state["combined"].copy()
+
+    st.divider()
+    st.header("Combined schedule")
+
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric("Total unique games", len(original))
+
+    col2.metric(
+        "Duplicate matches removed",
+        st.session_state["duplicates_removed"]
+    )
+
+    col3.metric(
+        "Columns discovered",
+        len(original.columns)
+    )
+
+    st.subheader("Filter your data")
+
+    filtered = original.copy()
+
+    if future_only:
+        date_column = next(
+            (
+                c for c in filtered.columns
+                if c.strip().lower() == "date"
+            ),
+            None
+        )
+
+        if date_column:
+            parsed_dates = pd.to_datetime(
+                filtered[date_column],
+                errors="coerce"
+            )
+
+            filtered = filtered[
+                parsed_dates.isna()
+                | (parsed_dates.dt.date >= datetime.now().date())
+            ]
+
+    with st.expander(
+        f"Show filters for all {len(original.columns)} columns",
+        expanded=True
+    ):
+
+        st.caption(
+            "Every column is filterable. You can combine "
+            "multiple filters. Leave a field blank to ignore it."
+        )
+
+        if st.button("Clear all filters"):
+            for column in original.columns:
+                st.session_state.pop(
+                    f"filter_text_{column}", None
+                )
+                st.session_state.pop(
+                    f"filter_values_{column}", None
+                )
+            st.rerun()
+
+        for index, column in enumerate(original.columns):
+
+            st.markdown(f"**{column}**")
+
+            values = original[column].dropna().astype(str)
+            unique_values = sorted(values.unique().tolist())
+
+            # Exact-value selection for manageable lists.
+            if len(unique_values) <= 150:
+
+                selected = st.multiselect(
+                    f"Select {column}",
+                    options=unique_values,
+                    key=f"filter_values_{column}",
+                    placeholder="All values"
+                )
+
+                if selected:
+                    filtered = filtered[
+                        filtered[column].astype(str).isin(selected)
+                    ]
+
+            # Text search is available for every column,
+            # including columns with many thousands of values.
+            search = st.text_input(
+                f"Search within {column}",
+                key=f"filter_text_{column}",
+                placeholder=f"Contains text in {column}..."
+            )
+
+            if search.strip():
+                filtered = filtered[
+                    filtered[column]
+                    .astype(str)
+                    .str.contains(
+                        search.strip(),
+                        case=False,
+                        na=False,
+                        regex=False
+                    )
+                ]
+
+            if index < len(original.columns) - 1:
+                st.divider()
+
+    st.subheader("Results")
+
+    st.metric(
+        "Games matching filters",
+        len(filtered)
+    )
+
+    st.dataframe(
+        filtered,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    # --------------------------------------------------
+    # EXPORTS
+    # --------------------------------------------------
+
+    st.subheader("Download results")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        csv = filtered.to_csv(
+            index=False
+        ).encode("utf-8-sig")
+
+        st.download_button(
+            "⬇ Download filtered CSV",
+            csv,
+            "gotsport_filtered.csv",
+            "text/csv",
+            use_container_width=True
+        )
+
+    with col2:
+        excel = io.BytesIO()
+
+        with pd.ExcelWriter(
+            excel,
+            engine="openpyxl"
+        ) as writer:
+            filtered.to_excel(
+                writer,
+                index=False,
+                sheet_name="Filtered Games"
+            )
+
+        st.download_button(
+            "⬇ Download filtered Excel",
+            excel.getvalue(),
+            "gotsport_filtered.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True
+        )
+
+    # Complete dataset downloads
+    with st.expander("Download complete combined dataset"):
+
+        st.download_button(
+            "Download all games (CSV)",
+            original.to_csv(index=False).encode("utf-8-sig"),
+            "gotsport_all_games.csv",
+            "text/csv"
+        )
+
+        full_excel = io.BytesIO()
+
+        with pd.ExcelWriter(
+            full_excel,
+            engine="openpyxl"
+        ) as writer:
+            original.to_excel(
+                writer,
+                index=False,
+                sheet_name="All Games"
+            )
+
+        st.download_button(
+            "Download all games (Excel)",
+            full_excel.getvalue(),
+            "gotsport_all_games.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+
+    # --------------------------------------------------
+    # SCAN REPORT
+    # --------------------------------------------------
+
+    with st.expander("Club scan report"):
+
+        st.dataframe(
+            st.session_state["scan_log"],
+            use_container_width=True,
+            hide_index=True
+        )
