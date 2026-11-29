@@ -324,6 +324,7 @@ def combine_reports(reports):
     return combined, duplicates_removed
 
 
+
 # --------------------------------------------------
 # RUN SCAN
 # --------------------------------------------------
@@ -341,10 +342,11 @@ if st.button(
         st.stop()
 
     if urlparse(event_url).hostname != "system.gotsport.com":
-        st.error("Please enter a GotSport event URL.")
+        st.error("Please enter a valid GotSport event URL.")
         st.stop()
 
     event_id = match.group(1)
+
     root = (
         f"https://system.gotsport.com/"
         f"org_event/events/{event_id}"
@@ -356,7 +358,12 @@ if st.button(
     progress = st.progress(0)
     status = st.empty()
 
+    pw = None
+    browser = None
+    context = None
+
     try:
+
         with st.spinner("Starting browser..."):
             pw, browser = start_browser()
 
@@ -378,20 +385,24 @@ if st.button(
                 "The page structure may need further investigation."
             )
 
-        total = len(clubs)
+        total_clubs = len(clubs)
 
-        st.info(f"Discovered {total} clubs.")
+        st.info(f"Discovered {total_clubs} clubs.")
 
+        # TEST MODE: only process the first club.
+        # Once successful, change this to list(clubs.items())
         test_clubs = list(clubs.items())[:1]
+
         total = len(test_clubs)
 
         for index, (club_id, club_name) in enumerate(test_clubs):
-    
+
             status.write(
                 f"Downloading {index + 1} of {total}: {club_name}"
             )
 
             try:
+
                 content, filename = download_club_export(
                     page, root, event_id, club_id
                 )
@@ -399,7 +410,9 @@ if st.button(
                 df = read_schedule(content, filename)
 
                 if df.empty:
-                    raise RuntimeError("Export contained no records")
+                    raise RuntimeError(
+                        "Export contained no records"
+                    )
 
                 reports.append(df)
 
@@ -412,6 +425,7 @@ if st.button(
                 })
 
             except Exception as exc:
+
                 scan_log.append({
                     "Club": club_name,
                     "Club ID": club_id,
@@ -420,41 +434,47 @@ if st.button(
                     "Details": str(exc)
                 })
 
-            progress.progress((index + 1) / total)
+            progress.progress(
+                (index + 1) / total
+            )
 
-        context.close()
-        browser.close()
-        pw.stop()
-
+        # Save scan diagnostics.
         st.session_state["scan_log"] = pd.DataFrame(scan_log)
 
-    if not reports:
-    st.error("No exports downloaded successfully.")
+        # Stop cleanly if no downloads succeeded.
+        if not reports:
 
-    st.subheader("Download diagnostics")
-    st.dataframe(
-        st.session_state["scan_log"],
-        use_container_width=True,
-        hide_index=True
-    )
+            st.error(
+                "No exports downloaded successfully."
+            )
 
-    st.stop()
+            st.subheader("Download diagnostics")
 
+            st.dataframe(
+                st.session_state["scan_log"],
+                use_container_width=True,
+                hide_index=True
+            )
 
+            st.stop()
+
+        # Combine and deduplicate successful reports.
         combined, removed = combine_reports(reports)
 
         st.session_state["combined"] = combined
+
         st.session_state["scan_log"] = pd.DataFrame(scan_log)
+
         st.session_state["duplicates_removed"] = removed
 
-        status.empty()
-        progress.empty()
-
-        st.success("Schedule collection completed!")
+        st.success(
+            f"Schedule collection completed! "
+            f"{len(combined)} records collected. "
+            f"{removed} duplicates removed."
+        )
 
     except Exception as exc:
-        status.empty()
-        progress.empty()
+
         st.error(str(exc))
 
         st.warning(
@@ -462,6 +482,29 @@ if st.button(
             "browser session, we will need to address that before "
             "automated collection can work."
         )
+
+    finally:
+
+        status.empty()
+        progress.empty()
+
+        try:
+            if context:
+                context.close()
+        except Exception:
+            pass
+
+        try:
+            if browser:
+                browser.close()
+        except Exception:
+            pass
+
+        try:
+            if pw:
+                pw.stop()
+        except Exception:
+            pass
 
 
 # --------------------------------------------------
