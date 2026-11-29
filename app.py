@@ -90,6 +90,15 @@ def discover_clubs(page, root, event_id):
         timeout=60000
     )
 
+    page.wait_for_timeout(5000)
+
+    st.write("DEBUG: Schedule page loaded")
+    st.write("URL:", page.url)
+    st.write("TITLE:", page.title())
+    st.write("EXPORT LINKS:", page.locator(
+    'a[href*="matches_export"]'
+    ).count())
+
     page.wait_for_timeout(3000)
 
     if check_verification(page):
@@ -189,7 +198,18 @@ def download_club_export(page, root, event_id, club_id):
         timeout=60000
     )
 
-    page.wait_for_timeout(2500)
+    # Give GotSport time to render the schedule.
+page.wait_for_timeout(8000)
+
+# Wait for the page to settle.
+page.wait_for_load_state(
+    "domcontentloaded",
+    timeout=30000
+)
+
+# Additional rendering time.
+page.wait_for_timeout(5000)
+
 
     body_text = page.locator("body").inner_text(timeout=10000)
 
@@ -200,10 +220,20 @@ def download_club_export(page, root, event_id, club_id):
         )
 
     # Inspect every link containing matches_export.
-    links = page.locator(
-        'a[href*="matches_export"]'
-    )
+links = page.locator(
+    'a[href*="matches_export"]'
+)
 
+try:
+    links.first.wait_for(
+        state="visible",
+        timeout=30000
+    )
+except Exception:
+    raise RuntimeError(
+        "Schedule page loaded, but the export hyperlink "
+        "did not become visible within 30 seconds."
+    )
     link_count = links.count()
 
     if link_count == 0:
