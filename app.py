@@ -75,68 +75,105 @@ def check_verification(page):
     return any(phrase in text for phrase in phrases)
 
 
+
 # --------------------------------------------------
 # DISCOVER CLUBS
 # --------------------------------------------------
 
 def discover_clubs(page, root, event_id):
+
+    clubs_url = root + "/clubs"
+
     page.goto(
-        root + "/clubs",
+        clubs_url,
         wait_until="domcontentloaded",
         timeout=60000
     )
 
-    page.wait_for_timeout(2000)
+    page.wait_for_timeout(3000)
 
     if check_verification(page):
         raise RuntimeError(
-            "GotSport returned a browser verification page "
-            "instead of the clubs list. Automated access is "
-            "not currently available from this hosting environment."
+            "GotSport browser verification encountered."
         )
+
+    # Collect all links, including their visible labels.
+    links = page.locator("a[href]").evaluate_all(
+        """els => els.map(a => ({
+            text: (a.innerText || '').trim(),
+            href: a.href
+        }))"""
+    )
 
     clubs = {}
 
-    links = page.locator("a[href]").all()
+    for item in links:
 
-    for link in links:
-        try:
-            href = link.get_attribute("href") or ""
-            label = link.inner_text().strip()
+        href = item["href"]
+        label = item["text"]
 
-            if not href:
-                continue
-
-            absolute = urljoin(root + "/clubs", href)
-            parsed = urlparse(absolute)
-
-            if parsed.hostname != "system.gotsport.com":
-                continue
-
-            if event_id not in parsed.path:
-                continue
-
-            # Club IDs may appear in URL paths or query strings.
-            path_match = re.search(r"/clubs/(\d+)", parsed.path)
-
-            params = parse_qs(parsed.query)
-
-            club_ids = []
-
-            if path_match:
-                club_ids.append(path_match.group(1))
-
-            for key in ["club", "club_id"]:
-                club_ids.extend(params.get(key, []))
-
-            for club_id in club_ids:
-                if club_id.isdigit():
-                    clubs[club_id] = label or f"Club {club_id}"
-
-        except Exception:
+        if not href:
             continue
 
+        parsed = urlparse(href)
+
+        if parsed.hostname != "system.gotsport.com":
+            continue
+
+        if event_id not in parsed.path:
+            continue
+
+        params = parse_qs(parsed.query)
+
+        # Look for club IDs in query parameters.
+        for key in ["club", "club_id", "id"]:
+
+            for club_id in params.get(key, []):
+
+                if club_id.isdigit():
+
+                    # Exclude generic navigation links.
+                    if label.lower() not in [
+                        "schedule",
+                        "clubs",
+                        "home",
+                        "scoring input"
+                    ]:
+
+                        clubs[club_id] = (
+                            label or f"Club {club_id}"
+                        )
+
+        # Look for club IDs in path structures.
+        patterns = [
+            r"/clubs/(\d+)",
+            r"/club/(\d+)"
+        ]
+
+        for pattern in patterns:
+
+            found = re.search(pattern, parsed.path)
+
+            if found:
+
+                club_id = found.group(1)
+
+                if label.lower() not in [
+                    "schedule",
+                    "clubs",
+                    "home",
+                    "scoring input"
+                ]:
+
+                    clubs[club_id] = (
+                        label or f"Club {club_id}"
+                    )
+
+    # Always include our known test club.
+    clubs.setdefault("3360", "Test Club 3360")
+
     return clubs
+
 
 
 # --------------------------------------------------
@@ -391,8 +428,8 @@ if st.button(
 
         # TEST MODE: only process the first club.
         # Once successful, change this to list(clubs.items())
-        test_clubs = list(clubs.items())[:1]
-
+        test_clubs = [("3360", "Test Club 3360")]
+        
         total = len(test_clubs)
 
         for index, (club_id, club_name) in enumerate(test_clubs):
