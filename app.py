@@ -189,104 +189,143 @@ def discover_clubs(page, root, event_id):
 # DOWNLOAD CLUB EXPORTS
 # --------------------------------------------------
 
+
+# --------------------------------------------------
+# DOWNLOAD CLUB EXPORT
+# --------------------------------------------------
+
 def download_club_export(page, root, event_id, club_id):
+
     schedule_url = f"{root}/schedules?club={club_id}"
 
-    page.goto(
-        schedule_url,
-        wait_until="domcontentloaded",
-        timeout=60000
-    )
-
-    # Give GotSport time to render the schedule.
-page.wait_for_timeout(8000)
-
-# Wait for the page to settle.
-page.wait_for_load_state(
-    "domcontentloaded",
-    timeout=30000
-)
-
-# Additional rendering time.
-page.wait_for_timeout(5000)
-
-
-    body_text = page.locator("body").inner_text(timeout=10000)
-
-    if check_verification(page):
-        raise RuntimeError(
-            "GotSport verification page encountered. "
-            + body_text[:500]
-        )
-
-    # Inspect every link containing matches_export.
-links = page.locator(
-    'a[href*="matches_export"]'
-)
-
-try:
-    links.first.wait_for(
-        state="visible",
-        timeout=30000
-    )
-except Exception:
-    raise RuntimeError(
-        "Schedule page loaded, but the export hyperlink "
-        "did not become visible within 30 seconds."
-    )
-    link_count = links.count()
-
-    if link_count == 0:
-        all_links = page.locator("a[href]").evaluate_all(
-            """els => els.map(a => ({
-                text: a.innerText,
-                href: a.href
-            }))"""
-        )
-
-        raise RuntimeError(
-            "No export hyperlink found. "
-            f"Current URL: {page.url}. "
-            f"Page title: {page.title()}. "
-            f"Links: {str(all_links[:30])[:2500]}. "
-            f"Page text: {body_text[:1000]}"
-        )
-
-    link = links.first
-
-    href = link.get_attribute("href")
-    link_text = link.inner_text()
-
-    absolute_href = urljoin(page.url, href)
+    debug = []
 
     try:
-        with page.expect_download(timeout=30000) as download_info:
-            link.click(timeout=15000)
+
+        debug.append(f"Opening: {schedule_url}")
+
+        response = page.goto(
+            schedule_url,
+            wait_until="domcontentloaded",
+            timeout=60000
+        )
+
+        # Allow GotSport to finish rendering.
+        page.wait_for_timeout(8000)
+
+        debug.append(f"Page URL: {page.url}")
+        debug.append(f"Page title: {page.title()}")
+
+        if response:
+            debug.append(f"HTTP status: {response.status}")
+
+        # Allow additional time for dynamic content.
+        page.wait_for_timeout(5000)
+
+        body_text = page.locator("body").inner_text(
+            timeout=15000
+        )
+
+        debug.append("Page text:")
+        debug.append(body_text[:3000])
+
+        if check_verification(page):
+            raise RuntimeError(
+                "GotSport verification page detected."
+            )
+
+        # Find the actual visible export hyperlink.
+        links = page.locator(
+            'a[href*="matches_export"]'
+        )
+
+        debug.append(
+            f"Export links found: {links.count()}"
+        )
+
+        links.first.wait_for(
+            state="visible",
+            timeout=30000
+        )
+
+        link = links.first
+
+        href = link.get_attribute("href")
+        link_text = link.inner_text()
+
+        debug.append(f"Export link text: {link_text}")
+        debug.append(f"Export link href: {href}")
+
+        # Perform an actual browser click.
+        debug.append("Attempting browser hyperlink click.")
+
+        with page.expect_download(
+            timeout=60000
+        ) as download_info:
+
+            link.scroll_into_view_if_needed()
+
+            page.wait_for_timeout(2000)
+
+            link.click(timeout=30000)
 
         download = download_info.value
 
-        path = download.path()
+        debug.append(
+            f"Downloaded filename: {download.suggested_filename}"
+        )
 
-        if not path:
-            raise RuntimeError("Download event had no file path")
+        # Save download to a temporary file.
+        with tempfile.NamedTemporaryFile(
+            delete=False
+        ) as temp:
 
-        with open(path, "rb") as file:
-            content = file.read()
+            temp_path = temp.name
+
+        try:
+
+            download.save_as(temp_path)
+
+            with open(temp_path, "rb") as file:
+                content = file.read()
+
+        finally:
+
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
 
         if not content:
-            raise RuntimeError("Downloaded file was empty")
+            raise RuntimeError(
+                "Downloaded file was empty."
+            )
 
-        return content, download.suggested_filename or "schedule.csv"
+        debug.append(
+            f"Downloaded bytes: {len(content)}"
+        )
+
+        return (
+            content,
+            download.suggested_filename or "schedule.csv"
+        )
 
     except Exception as exc:
-        raise RuntimeError(
-            f"Export link was found but download failed. "
-            f"Club ID: {club_id}. "
-            f"Link text: {link_text}. "
-            f"Link URL: {absolute_href}. "
-            f"Current page: {page.url}. "
-            f"Error: {str(exc)}"
-        )
+
+        debug.append("DOWNLOAD ERROR:")
+        debug.append(str(exc))
+
+        try:
+            debug.append(f"Final URL: {page.url}")
+            debug.append(f"Final title: {page.title()}")
+
+            debug.append(
+                page.locator("body").inner_text()[:2000]
+            )
+
+        except Exception:
+            pass
+
+        raise RuntimeError("\n".join(debug))
+
 
 # --------------------------------------------------
 # READ CSV OR EXCEL DOWNLOAD
